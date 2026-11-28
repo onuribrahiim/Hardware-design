@@ -1,174 +1,153 @@
 `timescale 1ns / 1ps
 
 // ============================================================================
-// Modül Adı    : fpip (Floating-Point IP Controller)
-// Açıklama     : Xilinx Floating-Point IP çekirdeği ile 32-bit IEEE-754
-//                toplama ve çıkarma işlemlerini AXI4-Stream el sıkışma (handshake)
-//                protokolu kullanarak FSM üzerinden yöneten kontrolcü modülü.
+// Module: fpip_new
+// Description: AXI4-Stream wrapper and FSM controller for a Floating-Point IP
+//              core. Latches input operands and operation mode, manages
+//              TVALID/TREADY handshakes across three slave channels, and
+//              monitors result completion.
 // ============================================================================
-
-module fpip #(
-    parameter DATA_WIDTH = 32  // Veri genişliği (32-bit Tek Duyarlıklı / Single Precision Float)
-)
-(
-    // --- Sistem Sinyalleri ---
-    input wire                  clk         , // Sistem saat sinyali
-    input wire                  reset       , // Asenkron aktif-yüksek reset sinyali
-
-    // --- Giriş Veri ve Kontrol Sinyalleri ---
-    input wire [DATA_WIDTH-1:0] data_1      , // 1. Operand (IEEE-754 Float32 formatında)
-    input wire [DATA_WIDTH-1:0] data_2      , // 2. Operand (IEEE-754 Float32 formatında)
-    input wire                  start_sytem , // İşlemi başlatan tetikleme sinyali (1 saat vuruşluk pulse)
-    input wire                  i_add_sub   , // İşlem türü seçimi: 0 = Toplama (+), 1 = Çıkarma (-)
-
-    // --- Çıkış Sinyalleri ---
-    output reg [DATA_WIDTH-1:0] data_out    , // Hesaplanan IEEE-754 Float32 sonuç verisi
-    output reg                  done_signal   // İşlemin tamamlandığını belirten bayrak sinyali
+module fpip_new #(
+    parameter DATA_WIDTH = 32
+)(
+    input  wire                  clk            , // System clock
+    input  wire                  reset          , // Active-low asynchronous reset
+    input  wire [DATA_WIDTH-1:0] data_1         , // First floating-point operand (A)
+    input  wire [DATA_WIDTH-1:0] data_2         , // Second floating-point operand (B)
+    input  wire                  axis_operation , // Operation select (0: Add, 1: Subtract)
+    input  wire                  start_ip_sytem , // Start trigger to initiate transaction
+    output wire                  done_signal    , // High when IP output result is valid
+    output wire [DATA_WIDTH-1:0] data_out         // Floating-point computation result
 );
 
-    // ========================================================================
-    // İç Yazmaçlar (Registers) ve Teller (Wires)
-    // ========================================================================
-    reg [DATA_WIDTH-1:0] r_data_1, r_data_2; // Giriş verilerini saklayan iç yazmaçlar
-    reg                  r_i_add_sub;       // İşlem komutunu saklayan iç yazmaç
+    // ------------------------------------------------------------------------
+    // Internal Registers & AXI4-Stream Handshake Wires
+    // ------------------------------------------------------------------------
+    // Operand A channel signals
+    reg                  a_tvalid;
+    reg [DATA_WIDTH-1:0] r_data_1;
+    wire                 a_tready; 
+    
+    // Operand B channel signals
+    reg                  b_tvalid;
+    reg [DATA_WIDTH-1:0] r_data_2;
+    wire                 b_tready;
+    
+    // Operation channel & result valid signals
+    reg  r_axis_operation;
+    reg  op_tvalid       ;
+    wire op_tready       ;
+    wire result_valid    ;
 
-    // AXI4-Stream Giriş Kanalları için Valid (Geçerli) Yazmaçları (Master -> Slave)
-    reg  a_valid, b_valid, op_valid;
-
-    // AXI4-Stream Giriş Kanalları için Ready (Hazır) Telleri (Slave -> Master)
-    wire a_tready, b_tready, op_tready;
-
-    // AXI4-Stream Çıkış Kanalı Sinyalleri (IP -> Master)
-    wire result_valid;                 // IP Core'un geçerli sonuç ürettiğini gösteren sinyal
-    wire [DATA_WIDTH-1:0] result;      // IP Core'dan çıkan ham sonuç verisi
-
-    // ========================================================================
-    // Xilinx Floating-Point IP Core Örnekleme (Instantiation)
-    // ========================================================================
-    floating_point_0 fp_ip (
-        .aclk                   (clk                ), // Ortak saat sinyali
-
-        // --- A Kanalı (1. Operand AXI-Stream Girişi) ---
-        .s_axis_a_tvalid        (a_valid            ), // A verisinin geçerli olduğunu bildiren sinyal
-        .s_axis_a_tready        (a_tready           ), // IP Core'un A verisini almaya hazır olduğunu belirten sinyal
-        .s_axis_a_tdata         (r_data_1           ), // A verisi bus hattı
-
-        // --- B Kanalı (2. Operand AXI-Stream Girişi) ---
-        .s_axis_b_tvalid        (b_valid            ), // B verisinin geçerli olduğunu bildiren sinyal
-        .s_axis_b_tready        (b_tready           ), // IP Core'un B verisini almaya hazır olduğunu belirten sinyal
-        .s_axis_b_tdata         (r_data_2           ), // B verisi bus hattı
-
-        // --- İşlem Kodu Kanalı (Operation AXI-Stream Girişi) ---
-        .s_axis_operation_tvalid(op_valid           ), // İşlem kodunun geçerli olduğunu bildiren sinyal
-        .s_axis_operation_tready(op_tready          ), // IP Core'un işlem kodunu almaya hazır olduğunu belirten sinyal
-        .s_axis_operation_tdata ({7'd0,r_i_add_sub} ), // İşlem kodu: LSB (0. bit) 0=Toplama, 1=Çıkarma
-
-        // --- Sonuç Kanalı (Result AXI-Stream Çıkışı) ---
-        .m_axis_result_tvalid   (result_valid       ), // IP Core'un geçerli sonuç ürettiğini bildiren sinyal
-        .m_axis_result_tready   (1'b1               ), // Çıkış hattının her zaman veri kabul etmeye hazır olduğunu bildirir
-        .m_axis_result_tdata    (result             )  // Üretilen 32-bit kayan noktalı sonuç verisi
+    // ------------------------------------------------------------------------
+    // Floating-Point IP Core Instantiation (AXI4-Stream Interface)
+    // ------------------------------------------------------------------------
+    floating_point_0 fp_ip_DUT (
+        .aclk                    (clk                     ), // System clock
+        
+        // Slave Channel A: First input operand
+        .s_axis_a_tvalid         (a_tvalid                ), // Operand A data is valid
+        .s_axis_a_tready         (a_tready                ), // IP is ready to accept Operand A
+        .s_axis_a_tdata          (r_data_1                ), // Latched Operand A data
+        
+        // Slave Channel B: Second input operand
+        .s_axis_b_tvalid         (b_tvalid                ), // Operand B data is valid
+        .s_axis_b_tready         (b_tready                ), // IP is ready to accept Operand B
+        .s_axis_b_tdata          (r_data_2                ), // Latched Operand B data
+        
+        // Slave Operation Channel: Defines arithmetic operation to execute
+        .s_axis_operation_tvalid (op_tvalid               ), // Operation opcode is valid
+        .s_axis_operation_tready (op_tready               ), // IP is ready to accept opcode
+        .s_axis_operation_tdata  ({7'd0, r_axis_operation}), // 8-bit opcode (0 = Add, 1 = Subtract)
+        
+        // Master Result Channel: Outputs computed result from the IP
+        .m_axis_result_tvalid    (result_valid            ), // IP indicates result is valid
+        .m_axis_result_tready    (1'b1                    ), // Downstream always ready to receive
+        .m_axis_result_tdata     (data_out                )  // Computed floating-point output
     );
 
-    // ========================================================================
-    // FSM (Sonlu Durum Makinesi) Durum Tanımlamaları
-    // ========================================================================
+    // ------------------------------------------------------------------------
+    // FSM State Definitions & Output Assignment
+    // ------------------------------------------------------------------------
     reg [1:0] state;
+    assign done_signal = result_valid;
 
-    localparam START = 2'b00; // Boşta (Idle) duruma geçiş ve tetikleme bekleme durumu
-    localparam LOAD  = 2'b01; // AXI-Stream verilerini IP Core'a aktarma ve el sıkışma durumu
-    localparam WAIT  = 2'b10; // IP Core'un hesaplamayı bitirmesini (pipelining) bekleme durumu
-    localparam DONE  = 2'b11; // Sonucu çıkışa kilitleme ve bitiş sinyalini üretme durumu
+    localparam START = 2'b00; // Idle state: waiting for start trigger
+    localparam LOAD  = 2'b01; // Handshake state: transferring operands & opcode to IP
+    localparam WAIT  = 2'b10; // Execution state: waiting for IP latency to complete
+    localparam DONE  = 2'b11; // Cleanup state: clearing registers and returning to START
 
-    // ========================================================================
-    // FSM Kontrol Mantığı (Senkron Saat ve Asenkron Reset)
-    // ========================================================================
-    always @(posedge clk or posedge reset) begin
-        if (reset) begin
-            // Reset anında tüm iç yazmaçlar ve çıkışlar güvenli varsayılan değerlerine sıfırlanır
-            r_data_1    <= 0;
-            r_data_2    <= 0;
-            r_i_add_sub <= 0;
-            a_valid     <= 0;
-            b_valid     <= 0;
-            op_valid    <= 0;
-            data_out    <= 0;
-            done_signal <= 0;
-            state       <= START;
+    // ------------------------------------------------------------------------
+    // Sequential Control FSM & Datapath Registers
+    // ------------------------------------------------------------------------
+    always @(posedge clk or negedge reset) begin
+        if (!reset) begin
+            // Active-low reset: initialize all registers to prevent X/Z propagation
+            a_tvalid         <= 0; 
+            r_data_1         <= 0;
+            
+            b_tvalid         <= 0;
+            r_data_2         <= 0;
+            
+            r_axis_operation <= 0;
+            op_tvalid        <= 0;
+            
+            state            <= 0;
         end else begin
             case (state)
-
-                // ------------------------------------------------------------
-                // DURUM 0: START (Başlangıç / Bekleme)
-                // ------------------------------------------------------------
-                START : begin
+                // Latch inputs and assert TVALID across all input channels
+                START: begin
+                    if (start_ip_sytem) begin
+                        r_data_1         <= data_1;
+                        r_data_2         <= data_2;
+                        r_axis_operation <= axis_operation;
+                        
+                        a_tvalid         <= 1;
+                        b_tvalid         <= 1;
+                        op_tvalid        <= 1;
+                        
+                        state            <= LOAD;
+                    end
+                end
+                
+                // AXI4-Stream Handshake: complete transfer when TVALID & TREADY are both high
+                LOAD: begin
+                    if (a_tvalid && a_tready) begin
+                        a_tvalid <= 0;
+                    end
+                    
+                    if (b_tvalid && b_tready) begin
+                        b_tvalid <= 0;
+                    end
+                    
+                    if (op_tvalid && op_tready) begin
+                        op_tvalid <= 0;
+                    end
+                    
+                    // Proceed to WAIT once all three channels have completed handshaking
+                    if (!a_tvalid && !b_tvalid && !op_tvalid) begin
+                        state <= WAIT;
+                    end
+                end
+                
+                // Wait for the Floating-Point IP to assert result_valid
+                WAIT: begin
+                    if (result_valid) begin
+                        state <= DONE;
+                    end
+                end
+                
+                // Clear latched input registers and return to idle
+                DONE: begin
                     r_data_1 <= 0;
                     r_data_2 <= 0;
-
-                    // Dış dünyadan tetikleme sinyali geldiğinde veriler yazmaçlara kilitlenir
-                    if (start_sytem) begin
-                        r_data_1    <= data_1;
-                        r_data_2    <= data_2;
-                        r_i_add_sub <= i_add_sub;
-
-                        // AXI kanallarında veri aktarımını başlatmak için VALID sinyalleri 1 yapılır
-                        a_valid     <= 1;
-                        b_valid     <= 1;
-                        op_valid    <= 1;
-
-                        state       <= LOAD; // Veri yükleme durumuna geç
-                    end
-                end 
-
-                // ------------------------------------------------------------
-                // DURUM 1: LOAD (AXI4-Stream El Sıkışma / Handshake)
-                // ------------------------------------------------------------
-                LOAD : begin
-                    // Her bir kanal için IP Core READY = 1 yaptığında el sıkışma gerçekleşir.
-                    // El sıkışması tamamlanan kanalın VALID sinyali 0'a çekilerek kapatılır.
-                    if (a_tready) begin
-                        a_valid <= 0;
-                    end
-                    if (b_tready) begin
-                        b_valid <= 0;
-                    end
-                    if (op_tready) begin
-                        op_valid <= 0;
-                    end
-
-                    // 3 kanalın da VALID sinyali 0 olduysa (yani tüm veriler IP tarafından alındıysa)
-                    // FSM kilitlenme (deadlock) yaşamadan güvenle WAIT durumuna geçer.
-                    if (!a_valid && !b_valid && !op_valid)
-                        state <= WAIT;
+                    state    <= START;
                 end
-
-                // ------------------------------------------------------------
-                // DURUM 2: WAIT (IP Core Sonuç Bekleme)
-                // ------------------------------------------------------------
-                WAIT : begin
-                    // IP Core boru hattı (pipeline) gecikmesini tamamlayıp sonucu hazırladığında
-                    // m_axis_result_tvalid (result_valid) sinyalini 1 yapar.
-                    if (result_valid) begin
-                        data_out    <= result; // Hesaplanan sonucu çıkış yazmacına kaydet
-                        done_signal <= 1;      // Dış dünyaya işlemin bittiğini haber ver
-                        state       <= DONE;   // Tamamlandı durumuna geç
-                    end
+                
+                // Safe fallback to START state
+                default: begin
+                    state <= START;
                 end
-
-                // ------------------------------------------------------------
-                // DURUM 3: DONE (Tamamlandı ve Sıfırlama)
-                // ------------------------------------------------------------
-                DONE : begin
-                    done_signal <= 0;    // Bitiş sinyali 1 saat vuruşundan sonra indirilir (pulse)
-                    state       <= START; // Yeni bir işlem almak üzere başa dön
-                end
-
-                // ------------------------------------------------------------
-                // DEFAULT (Beklenmeyen Durum Güvenliği)
-                // ------------------------------------------------------------
-                default : begin
-                    state <= DONE; // Hatalı bir duruma düşülürse güvenli olarak bitişe yönlendir
-                end
-
             endcase
         end
     end
