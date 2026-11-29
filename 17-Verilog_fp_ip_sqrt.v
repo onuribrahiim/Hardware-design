@@ -1,135 +1,119 @@
-// ============================================================================
-// File Name   : fpip_sqrt.v
-// Module Name : fpip_sqrt
-// Description : Floating-Point Square Root Wrapper Module
-//               This module wraps AMD/Xilinx Floating-Point IP Core (configured
-//               for Square Root operation) with a Finite State Machine (FSM)
-//               to manage AXI4-Stream handshaking protocols and control signals.
-//
-// Author      : Halil İbrahim Onur
-// Target Board: Nexys A7-100T / Xilinx FPGA
-// Standard    : IEEE 754 Single-Precision Floating-Point (32-bit default)
-// ============================================================================
-
 `timescale 1ns / 1ps
 
+//------------------------------------------------------------------------------
+// Module : fpip_sqrt
+// Brief  : Wrapper around the Xilinx Floating-Point IP (square root, single
+//          precision). An FSM drives the AXI4-Stream handshake on the IP's
+//          input channel, captures the result, and reports completion with a
+//          one-cycle done pulse aligned with valid output data.
+//
+// Usage  : 1) Put the operand on data_in and assert start_sytem.
+//          2) Wait for done_signal; data_out is valid in that same cycle and
+//             is held until the next result is captured.
+//          3) Deassert start_sytem after the result. If it stays high, the
+//             module immediately starts a new operation (continuous mode).
+//
+// Reset  : Asynchronous, active-low.
+//------------------------------------------------------------------------------
 module fpip_sqrt #(
-    parameter DATA_WIDTH = 32  // Floating-point veri genişliği (IEEE-754 Single Precision: 32 bit)
+    parameter DATA_WIDTH = 32                  // IEEE 754 single precision
 )(
-    // --- Sistem Sinyalleri ---
-    input  wire                  clk,                 // Sistem Saat Sinyali (System Clock)
-    input  wire                  reset,               // Asenkron/Senkron Pozitif Reset Sinyali (Active High Reset)
-    
-    // --- Kullanıcı Kontrol ve Veri Arayüzü ---
-    input  wire                  start_signal,        // Karekök alma işlemini başlatan tetikleme sinyali
-    input  wire [DATA_WIDTH-1:0] data_in,             // Karekökü alınacak IEEE-754 formatındaki girdi verisi
-    output reg  [DATA_WIDTH-1:0] data_out,            // Hesaplanan karekök sonucu (IEEE-754 Floating Point)
-    output reg                  done_finish_signal   // İşlemin tamamlandığını belirten bayrak (1 clock cycle pulse)
+    input  wire                  clk         , // System clock
+    input  wire                  reset       , // Asynchronous reset, active-low
+    input  wire                  start_sytem , // Start request (level-sensitive)
+    input  wire [DATA_WIDTH-1:0] data_in     , // Operand (floating-point)
+    output wire                  done_signal , // One-cycle pulse: result is valid
+    output wire [DATA_WIDTH-1:0] data_out      // Square root result (registered)
 );
 
-    // ========================================================================
-    // İç Kayıtlar ve Dahili Sinyal Tanımlamaları
-    // ========================================================================
-    reg  [DATA_WIDTH-1:0] r_data_in;    // Girdi verisini saklayan dahili saklayıcı (Register)
-    reg                   a_valid;      // IP Core için AXI4-Stream 'Slave Valid' el sıkışma sinyali
-    wire                  a_tready;     // IP Core'dan gelen 'Slave Ready' hazır olma sinyali
-    wire                  result_valid; // IP Core'dan gelen 'Master Valid' sonuç geçerli sinyali
-    wire [DATA_WIDTH-1:0] result;       // IP Core tarafından üretilen karekök sonucu
+// ---------------------------------------------------------------------------
+// Internal signals
+// ---------------------------------------------------------------------------
+reg                   a_tvalid     ;  // AXI-Stream input valid (to IP)
+reg  [DATA_WIDTH-1:0] r_data_in    ;  // Registered operand sent to the IP
+wire                  a_tready     ;  // AXI-Stream input ready (from IP)
+wire                  result_valid ;  // IP output valid
+wire [DATA_WIDTH-1:0] w_data_out   ;  // Raw IP result
+reg  [DATA_WIDTH-1:0] r_data_out   ;  // Registered result (output stage)
+reg                   r_done_signal;  // Registered done pulse
 
-    // ========================================================================
-    // Floating-Point IP Core Örnekleme (Instantiation)
-    // ========================================================================
-    // Xilinx Vivado Floating-Point IP Core (Square Root modunda yapılandırılmış)
-    floating_point_0 DUT (
-        .aclk                  (clk),           // IP Core saat girişi
-        .s_axis_a_tvalid       (a_valid),       // Girdi verisinin geçerli olduğunu IP Core'a bildirir
-        .s_axis_a_tready       (a_tready),      // IP Core'un veriyi kabule hazır olduğunu bildirir
-        .s_axis_a_tdata        (r_data_in),     // İşlenecek 32-bit kayan noktalı veri
-        .m_axis_result_tvalid (result_valid),  // IP Core çıkış verisinin geçerli/hazır olduğunu gösterir
-        .m_axis_result_tready (1'b1),          // Modül sonuçları almaya her zaman hazır (Constant High)
-        .m_axis_result_tdata  (result)         // Hesaplanmış karekök çıktı verisi
-    );
+// ---------------------------------------------------------------------------
+// Floating-point IP instance (configured for square root)
+// ---------------------------------------------------------------------------
+floating_point_0 fpip_sqrt_DUT(
+    .aclk                (clk         ),
+    .s_axis_a_tvalid     (a_tvalid    ),
+    .s_axis_a_tready     (a_tready    ),
+    .s_axis_a_tdata      (r_data_in   ),
+    .m_axis_result_tvalid(result_valid), // Result is ready and valid
+    .m_axis_result_tready(1'b1        ), // Always ready to accept the result
+    .m_axis_result_tdata (w_data_out  )
+);
 
-    // ========================================================================
-    // FSM Durum Kodlamaları (State Encodings)
-    // ========================================================================
-    reg [1:0] state;
+// ---------------------------------------------------------------------------
+// Output assignments (result and done are driven from registers so that
+// data_out and done_signal rise in the same clock cycle)
+// ---------------------------------------------------------------------------
+assign data_out    = r_data_out   ;
+assign done_signal = r_done_signal;
 
-    localparam START = 2'b00;  // Başlangıç ve Tetikleme Bekleme Durumu
-    localparam LOAD  = 2'b01;  // Veriyi IP Core'a AXI-Stream Protokolü ile Yükleme Durumu
-    localparam WAIT  = 2'b10;  // IP Core Pipelined Hesaplama Bitimini Bekleme Durumu
-    localparam DONE  = 2'b11;  // Sonucu Çıkışa Aktarma ve Bitiş Sinyali Üretme Durumu
+// ---------------------------------------------------------------------------
+// Control FSM
+// ---------------------------------------------------------------------------
+reg [1:0] state;
 
-    // ========================================================================
-    // Durum Makinesi Mantığı (FSM Sequential Logic)
-    // ========================================================================
-    always @(posedge clk or posedge reset) begin
-        if (reset) begin
-            // Reset durumunda tüm iç kayıtları ve çıkışları sıfırla
-            state              <= START;
-            data_out           <= {DATA_WIDTH{1'b0}};
-            done_finish_signal <= 1'b0;
-            r_data_in          <= {DATA_WIDTH{1'b0}};
-            a_valid            <= 1'b0;
-        end else begin
-            case (state)
-                
-                // ------------------------------------------------------------
-                // DURUM 0: START (Bekleme & Başlatma)
-                // ------------------------------------------------------------
-                START: begin
-                    r_data_in <= {DATA_WIDTH{1 me b0}};
-                    if (start_signal) begin
-                        r_data_in <= data_in;       // Giriş verisini saklayıcıya mandalla (Latch)
-                        a_valid   <= 1'b1;          // AXI-Stream veri geçerlilik bayrağını kaldır
-                        state     <= LOAD;          // Veri yükleme durumuna geç
-                    end
+localparam START = 2'b00;  // Idle: wait for a start request
+localparam LOAD  = 2'b01;  // Send operand to the IP (input handshake)
+localparam WAIT  = 2'b10;  // Wait for the IP result
+localparam DONE  = 2'b11;  // Clear the done pulse, return to idle
+
+always @(posedge clk or negedge reset) begin
+    if (!reset) begin
+        a_tvalid      <= 0    ;
+        r_data_in     <= 0    ;
+        r_data_out    <= 0    ;
+        r_done_signal <= 0    ;
+        state         <= START;
+    end else begin
+        case (state)
+
+            // Idle: on a start request, latch the operand and raise tvalid
+            START : begin
+                if (start_sytem) begin
+                    r_data_in <= data_in;
+                    a_tvalid  <= 1      ;
+                    state     <= LOAD   ;
                 end
+            end
 
-                // ------------------------------------------------------------
-                // DURUM 1: LOAD (AXI4-Stream El Sıkışma / Handshake)
-                // ------------------------------------------------------------
-                LOAD: begin
-                    // IP Core veriyi kabul ettiğinde (a_tready = 1) valid sinyalini düşür
-                    if (a_tready) begin
-                        a_valid <= 1'b0;
-                    end 
-                    
-                    // El sıkışma tamamlanıp a_valid 0 olduğunda hesaplama bekleme durumuna geç
-                    if (!a_valid) begin
-                        state <= WAIT; 
-                    end
+            // Hold tvalid until the IP accepts the data (tvalid && tready)
+            LOAD : begin
+                if (a_tvalid && a_tready) begin
+                    a_tvalid <= 0   ;
+                    state    <= WAIT;
                 end
+            end
 
-                // ------------------------------------------------------------
-                // DURUM 2: WAIT (Hesaplama Bekleme)
-                // ------------------------------------------------------------
-                WAIT: begin
-                    // IP Core hesaplamayı bitirip sonucu çıkışa verdiğinde (result_valid = 1)
-                    if (result_valid) begin
-                        data_out           <= result; // Hesaplanmış sonucu çıkışa aktar
-                        done_finish_signal <= 1'b1;   // Bitiş sinyalini aktif yap
-                        state              <= DONE;   // Bitiş durumuna geç
-                    end
+            // Wait for the IP result; capture it and raise done in the same cycle
+            WAIT : begin
+                if (result_valid) begin
+                    r_data_out    <= w_data_out;
+                    r_done_signal <= 1'b1      ;
+                    state         <= DONE      ;
                 end
+            end
 
-                // ------------------------------------------------------------
-                // DURUM 3: DONE (Tamamlama ve Sıfırlama)
-                // ------------------------------------------------------------
-                DONE: begin
-                    done_finish_signal <= 1'b0;       // Bitiş bayrağını indir (1 clock pulse süresi)
-                    state              <= START;      // Yeni işlem için başa dön
-                end
+            // Done is high during this state; clear it so it is a one-cycle pulse
+            DONE : begin
+                r_done_signal <= 1'b0 ;
+                state         <= START;
+            end
 
-                // ------------------------------------------------------------
-                // DEFAULT: Güvenli Durum (Latch-up Önleme)
-                // ------------------------------------------------------------
-                default: begin
-                    state <= DONE;
-                end
-
-            endcase
-        end
+            default : begin
+                state <= START;
+            end
+        endcase
     end
+end
 
 endmodule
