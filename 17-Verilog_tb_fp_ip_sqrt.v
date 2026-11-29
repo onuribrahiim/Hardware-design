@@ -1,163 +1,184 @@
 `timescale 1ns / 1ps
 
-/**
- * @file tb_fpip_sqrt.v
- * @brief Testbench for Floating-Point Square Root IP Core (IEEE-754 Single Precision)
- * @details Validates test cases including standard positive values, zero edge case,
- *          and invalid operations such as square root of a negative floating-point number.
- */
+//------------------------------------------------------------------------------
+// Testbench : tb_fpip_sqrt
+// Brief     : Self-checking testbench for the fpip_sqrt wrapper (Xilinx
+//             Floating-Point IP, single-precision square root).
+//
+// Tests     : 1-5) Normal values and zero, compared bit-exact against the
+//                  expected IEEE 754 result (===).
+//             6)   NaN input  -> NaN output
+//             7)   Negative input (invalid operation) -> NaN output
+//
+// NaN check : Instead of matching one exact NaN pattern, the result is
+//             accepted if exponent bits are all ones and the fraction is
+//             non-zero, so any NaN encoding produced by the IP passes.
+//
+// Protocol  : Each test raises start_sytem with the operand, waits for
+//             done_signal, checks data_out, then releases start_sytem.
+//------------------------------------------------------------------------------
+module tb_fpip_sqrt();
 
-module tb_fpip_sqrt ();
+parameter DATA_WIDTH = 32;
 
-    //--------------------------------------------------------------------------
-    // Parameters & Signals Declaration
-    //--------------------------------------------------------------------------
-    parameter DATA_WIDTH = 32;
+// ---------------------------------------------------------------------------
+// DUT connections
+// ---------------------------------------------------------------------------
+reg                   clk         ;  // Clock (driven by testbench)
+reg                   reset       ;  // Active-low reset (driven by testbench)
+reg                   start_sytem ;  // Start request
+reg  [DATA_WIDTH-1:0] data_in     ;  // Operand
+wire                  done_signal ;  // Driven by DUT: result valid pulse
+wire [DATA_WIDTH-1:0] data_out    ;  // Driven by DUT: square root result
 
-    reg                  clk;
-    reg                  reset;
-    reg                  start_system;
-    reg [DATA_WIDTH-1:0] data_in;
-    
-    wire [DATA_WIDTH-1:0] data_out;
-    wire                  out_done;
+fpip_sqrt #(
+    .DATA_WIDTH(DATA_WIDTH)
+) fpip_sqrt_DUT (
+    .clk         (clk         ),
+    .reset       (reset       ),
+    .start_sytem (start_sytem ),
+    .data_in     (data_in     ),
+    .done_signal (done_signal ),
+    .data_out    (data_out    )
+);
 
-    //--------------------------------------------------------------------------
-    // Device Under Test (DUT) Instantiation
-    //--------------------------------------------------------------------------
-    fpip_sqrt #(
-        .DATA_WIDTH(DATA_WIDTH)
-    ) fpip_sqrt_DUT (
-        .clk          (clk          ),
-        .reset        (reset        ),
-        .start_system (start_system ),
-        .data_in      (data_in      ),
-        .data_out     (data_out     ),
-        .out_done     (out_done     )
-    );
+// ---------------------------------------------------------------------------
+// Expected results (IEEE 754 single precision)
+// ---------------------------------------------------------------------------
+localparam TEST1_sonuc = 32'h3f19999a;  // sqrt(0.36) = 0.6
+localparam TEST2_sonuc = 32'h3f333333;  // sqrt(0.49) = 0.7
+localparam TEST3_sonuc = 32'h40800000;  // sqrt(16)   = 4.0
+localparam TEST4_sonuc = 32'h3f666666;  // sqrt(0.81) = 0.9
+localparam TEST5_sonuc = 32'h0       ;  // sqrt(0)    = 0
 
-    //--------------------------------------------------------------------------
-    // Clock Generation (50 MHz -> 20ns period)
-    //--------------------------------------------------------------------------
-    always #10 clk = ~clk; 
+// ---------------------------------------------------------------------------
+// Clock generation: 10 ns period (100 MHz)
+// ---------------------------------------------------------------------------
+always #5 clk = ~clk;
 
-    //--------------------------------------------------------------------------
-    // Watchdog Timer (Timeout Guard)
-    //--------------------------------------------------------------------------
-    initial begin
-        #500000;
-        $display("[ERROR] Watchdog timeout reached! Simulation terminated.");
-        $finish;
-    end 
+// ---------------------------------------------------------------------------
+// Watchdog: ends the simulation if done_signal never asserts
+// (e.g. AXI4-Stream handshake or IP latency stall)
+// ---------------------------------------------------------------------------
+initial begin
+    #100000;
+    $display("------ FP_IP_SQRT TESTBENCH WATCHDOG ALARM ------");
+    $display("FAIL: Simulation timeout! 'done_signal' did not assert (AXI4-Stream handshake or IP latency stall).");
+    $finish;
+end
 
-    //--------------------------------------------------------------------------
-    // Test Stimulus & Verification
-    //--------------------------------------------------------------------------
-    initial begin
-        // System Initialization
-        data_in      = 32'h0;
-        reset        = 1'b1;
-        clk          = 1'b0;
-        start_system = 1'b0;
+// ---------------------------------------------------------------------------
+// Main stimulus
+// Signals are driven 1 ns after the clock edge (#1) to avoid race conditions
+// with the DUT sampling on the same edge.
+// ---------------------------------------------------------------------------
+initial begin
+    // Initial values; DUT starts in reset (reset is active-low)
+    clk         = 0;
+    reset       = 0;
+    start_sytem = 0;
+    data_in     = 0;
 
-        // Apply Reset
-        repeat(2) @(posedge clk);
-        reset = 1'b0;
+    // Release reset after one clock edge, then wait one more edge
+    @(posedge clk) #1;
+    reset = 1;
+    @(posedge clk) #1;
 
-        //======================================================================
-        // TEST 1: sqrt(0.25) = 0.5
-        // IEEE-754: 0.25 -> 0x3E800000 | 0.5 -> 0x3F000000
-        //======================================================================
-        $display("\n------- TEST 1 -------");
-        $display("Calculating sqrt(0.25)... Expected Result = 0.5");
-        
-        data_in      = 32'h3e800000;
-        start_system = 1'b1;
-        wait(out_done);
-        @(posedge clk);
-        start_system = 1'b0;
+    // ---------------- TEST 1: sqrt(0.36) = 0.6 ----------------
+    $display("------------------------------");
+    $display("------------TEST1-------------");
+    start_sytem = 1;                  // Request an operation
+    data_in     = 32'h3eb851ec;       // 0.36
+    wait(done_signal);                // Wait until the result is valid
+    @(posedge clk) #1;                // Sample one cycle later (data_out is held)
+    $display("sqrt(0.36)=0.6 ");
+    $display(" beklenen islem sonucu=%h | ip sonucu =%h | %s ", TEST1_sonuc, data_out,
+             (TEST1_sonuc === data_out) ? "TRUE" : "FAIL");
+    start_sytem = 0;                  // Release start before the next test
+    repeat(2) @(posedge clk) #1;      // Short idle gap between tests
 
-        $display("Input = %h | Output = %h | Expected = 3f000000 | Status: %s",
-                 data_in, data_out, (data_out == 32'h3f000000) ? "PASS" : "FAIL");
-        
-        repeat(6) @(posedge clk);
+    // ---------------- TEST 2: sqrt(0.49) = 0.7 ----------------
+    $display("------------------------------");
+    $display("------------TEST2-------------");
+    start_sytem = 1;
+    data_in     = 32'h3efae148;       // 0.49
+    wait(done_signal);
+    @(posedge clk) #1;
+    $display("sqrt(0.49)=0.7 ");
+    $display(" beklenen islem sonucu=%h | ip sonucu =%h | %s ", TEST2_sonuc, data_out,
+             (TEST2_sonuc === data_out) ? "TRUE" : "FAIL");
+    start_sytem = 0;
+    repeat(2) @(posedge clk) #1;
 
-        //======================================================================
-        // TEST 2: sqrt(0.36) = 0.6
-        // IEEE-754: 0.36 -> 0x3EB851EC | 0.6 -> 0x3F19999A
-        //======================================================================
-        $display("\n------- TEST 2 -------");
-        $display("Calculating sqrt(0.36)... Expected Result = 0.6");
-        
-        data_in      = 32'h3eb851ec;
-        start_system = 1'b1;
-        wait(out_done);
-        @(posedge clk);
-        start_system = 1'b0;
+    // ---------------- TEST 3: sqrt(16) = 4 ----------------
+    $display("------------------------------");
+    $display("------------TEST3-------------");
+    start_sytem = 1;
+    data_in     = 32'h41800000;       // 16.0
+    wait(done_signal);
+    @(posedge clk) #1;
+    $display("sqrt(16)=4 ");
+    $display(" beklenen islem sonucu=%h | ip sonucu =%h | %s ", TEST3_sonuc, data_out,
+             (TEST3_sonuc === data_out) ? "TRUE" : "FAIL");
+    start_sytem = 0;
+    repeat(2) @(posedge clk) #1;
 
-        $display("Input = %h | Output = %h | Expected = 3f19999a | Status: %s",
-                 data_in, data_out, (data_out == 32'h3f19999a) ? "PASS" : "FAIL");
-        
-        repeat(6) @(posedge clk);
+    // ---------------- TEST 4: sqrt(0.81) = 0.9 ----------------
+    $display("------------------------------");
+    $display("------------TEST4-------------");
+    start_sytem = 1;
+    data_in     = 32'h3f4f5c29;       // ~0.81 (not exactly representable)
+    wait(done_signal);
+    @(posedge clk) #1;
+    $display("sqrt(0.81)=0.9 ");
+    $display(" beklenen islem sonucu=%h | ip sonucu =%h | %s ", TEST4_sonuc, data_out,
+             (TEST4_sonuc === data_out) ? "TRUE" : "FAIL");
+    start_sytem = 0;
+    repeat(2) @(posedge clk) #1;
 
-        //======================================================================
-        // TEST 3: sqrt(0.1296) = 0.36
-        // IEEE-754: 0.1296 -> 0x3E04B5DD | 0.36 -> 0x3EB851EC
-        //======================================================================
-        $display("\n------- TEST 3 -------");
-        $display("Calculating sqrt(0.1296)... Expected Result = 0.36");
-        
-        data_in      = 32'h3e04b5dd;
-        start_system = 1'b1;
-        wait(out_done);
-        @(posedge clk);
-        start_system = 1'b0;
+    // ---------------- TEST 5: sqrt(0) = 0 (corner case) ----------------
+    $display("------------------------------");
+    $display("------------TEST5-------------");
+    start_sytem = 1;
+    data_in     = 32'h0;              // 0.0
+    wait(done_signal);
+    @(posedge clk) #1;
+    $display("sqrt(0)=0 ");
+    $display(" beklenen islem sonucu=%h | ip sonucu =%h | %s ", TEST5_sonuc, data_out,
+             (TEST5_sonuc === data_out) ? "TRUE" : "FAIL");
+    start_sytem = 0;
+    repeat(2) @(posedge clk) #1;
 
-        $display("Input = %h | Output = %h | Expected = 3eb851ec | Status: %s",
-                 data_in, data_out, (data_out == 32'h3eb851ec) ? "PASS" : "FAIL");
-        
-        repeat(6) @(posedge clk);
+    // ---------------- TEST 6: sqrt(NaN) = NaN ----------------
+    // Pass condition: exponent all ones AND fraction non-zero (any NaN)
+    $display("------------------------------");
+    $display("------------TEST6-------------");
+    $display("--------------NaN-------------");
+    start_sytem = 1;
+    data_in     = 32'h7fc00000;       // quiet NaN
+    wait(done_signal);
+    @(posedge clk) #1;
+    $display("sqrt(NaN)=NaN ");
+    $display("işlem verisi=%h | ip sonucu =%h | %s ", data_in, data_out,
+             (data_out[30:23] == 8'hff && data_out[22:0] != 0) ? "TRUE" : "FALSE");
+    start_sytem = 0;
+    repeat(2) @(posedge clk) #1;
 
-        //======================================================================
-        // TEST 4: Edge Case - sqrt(0.0) = 0.0
-        // IEEE-754: 0.0 -> 0x00000000
-        //======================================================================
-        $display("\n------- TEST 4 -------");
-        $display("Calculating sqrt(0.0)... Expected Result = 0.0");
-        
-        data_in      = 32'h00000000;
-        start_system = 1'b1;
-        wait(out_done);
-        @(posedge clk);
-        start_system = 1'b0;
+    // ---------------- TEST 7: sqrt(-25) = NaN (invalid operation) ----------------
+    $display("------------------------------");
+    $display("------------TEST7-------------");
+    $display("-----------NEGATİF------------");
+    start_sytem = 1;
+    data_in     = 32'hc1c80000;       // -25.0
+    wait(done_signal);
+    @(posedge clk) #1;
+    $display("sqrt(-25)=NaN ");
+    $display("işlem verisi=%h   | ip sonucu =%h | %s ", data_in, data_out,
+             (data_out[30:23] == 8'hff && data_out[22:0] != 0) ? "TRUE" : "FALSE");
+    start_sytem = 0;
+    repeat(2) @(posedge clk) #1;
 
-        $display("Input = %h | Output = %h | Expected = 00000000 | Status: %s",
-                 data_in, data_out, (data_out == 32'h00000000) ? "PASS" : "FAIL");
-        
-        repeat(6) @(posedge clk);
-
-        //======================================================================
-        // TEST 5: Invalid Operation - sqrt(-0.81)
-        // IEEE-754 Input: -0.81 -> 0xBF4F5C29
-        // IEEE-754 Expected Output: NaN (Quiet NaN) -> 0x7FC00000
-        //======================================================================
-        $display("\n------- TEST 5 -------");
-        $display("Calculating sqrt(-0.81)... Expected Result = NaN (Quiet NaN)");
-        
-        data_in      = 32'hbf4f5c29;
-        start_system = 1'b1;
-        wait(out_done);
-        @(posedge clk);
-        start_system = 1'b0;
-
-        $display("Input = %h | Output = %h | Expected = 7fc00000 | Status: %s",
-                 data_in, data_out, (data_out == 32'h7fc00000) ? "PASS" : "FAIL");
-        
-        repeat(6) @(posedge clk);
-
-        // Finish Simulation
-        $display("\n[INFO] All test vectors executed successfully.");
-        $finish;
-    end
+    $finish;                          // End of simulation
+end
 
 endmodule
